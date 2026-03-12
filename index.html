@@ -1,0 +1,1334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Isaiah Rogue</title>
+  <style>
+    :root {
+      --bg-1: #0b0d10;
+      --bg-2: #141821;
+      --ink: #e6e6e6;
+      --accent: #f0544f;
+      --accent-2: #6bd6ff;
+      --muted: #7a7f87;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(1200px 700px at 20% 10%, #1a2230 0%, var(--bg-1) 55%, #050608 100%);
+      color: var(--ink);
+      font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+    }
+    #wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      padding: 20px;
+    }
+    canvas {
+      width: min(960px, 95vw);
+      height: auto;
+      aspect-ratio: 16 / 9;
+      background: radial-gradient(700px 500px at 50% 40%, #1b1f2a 0%, #0e1118 70%, #0a0c12 100%);
+      border: 2px solid #2a2f3a;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.5);
+      image-rendering: pixelated;
+    }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="960" height="540"></canvas>
+  </div>
+<script>
+// ============================================================
+//  CORE ENGINE SETUP
+// ============================================================
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width;
+const H = canvas.height;
+
+const ROOM = { x: 40, y: 70, w: W - 80, h: H - 110 };
+const keys = {};
+const mouse = { x: W / 2, y: H / 2, down: false, released: false };
+
+const SAVE_KEY = "isaiah_rogue_save_v2";
+const save = loadSave();
+
+let lastTime = 0;
+
+const game = {
+  state: "title",
+  paused: false,
+  floor: 1,
+  roomIndex: 0,
+  roomsPerFloor: 3,
+  roomTransition: 0,
+  message: "",
+  messageTimer: 0,
+  lastCharacter: "isaiah",
+  bossActive: false,
+  pendingNextFloor: false,
+  // Wave system
+  wave: 0,
+  waveTimer: 0,
+  wavePending: false,
+  totalWaves: 0,
+  waveDelay: 1.8,
+  particles: [],
+  screenShake: 0
+};
+
+let player = null;
+let enemies = [];
+let projectiles = [];
+let enemyProjectiles = [];
+let lasers = [];
+let boss = null;
+
+const RNG = () => Math.random();
+const rRange = (a, b) => a + RNG() * (b - a);
+const rInt = (a, b) => Math.floor(rRange(a, b + 1));
+
+// ============================================================
+//  INPUT
+// ============================================================
+document.addEventListener("keydown", (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === "Escape" && game.state === "playing") game.paused = !game.paused;
+  if (game.state === "title") {
+    if (e.key === "1") startGame("isaiah");
+    if (e.key === "2") attemptStartLaser();
+    if (e.key === "Enter" || e.key === " ") startGame("isaiah");
+  }
+  if (game.state === "gameover" && (e.key === "Enter" || e.key === " ")) {
+    startGame(game.lastCharacter || "isaiah");
+  }
+});
+document.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+canvas.addEventListener("mousemove", (e) => {
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - rect.left) * (W / rect.width);
+  mouse.y = (e.clientY - rect.top) * (H / rect.height);
+});
+canvas.addEventListener("mousedown", () => { mouse.down = true; });
+canvas.addEventListener("mouseup", () => { mouse.down = false; mouse.released = true; });
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// ============================================================
+//  GAME LOOP
+// ============================================================
+function loop(ts) {
+  const now = ts / 1000;
+  const dt = Math.min(0.05, now - (lastTime || now));
+  lastTime = now;
+
+  if (game.state === "playing" && !game.paused) update(dt);
+  draw();
+  mouse.released = false;
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ============================================================
+//  CHARACTERS
+// ============================================================
+const CHARACTERS = {
+  isaiah: {
+    id: "isaiah", name: "Isaiah",
+    maxHearts: 3, speed: 170, fireRate: 8, damage: 1.2,
+    projSpeed: 430, color: "#f4c542",
+    description: "Fast shots, moderate damage"
+  },
+  laser: {
+    id: "laser", name: "Locked One",
+    maxHearts: 1, speed: 230, fireRate: 4, damage: 1.0,
+    projSpeed: 430, color: "#73d7ff",
+    description: "Charge Eye Laser, high burst"
+  }
+};
+
+function createPlayer(characterId) {
+  const stats = CHARACTERS[characterId];
+  return {
+    id: characterId, name: stats.name,
+    x: W / 2, y: H / 2,
+    vx: 0, vy: 0,
+    r: 16, color: stats.color,
+    speed: stats.speed,
+    maxHearts: stats.maxHearts, hearts: stats.maxHearts,
+    fireRate: stats.fireRate, damage: stats.damage,
+    projSpeed: stats.projSpeed,
+    fireCooldown: 0, invincible: 0,
+    charge: 0, chargeMax: 1.0, weakCooldown: 0,
+    // smooth movement
+    targetVx: 0, targetVy: 0
+  };
+}
+
+function attemptStartLaser() {
+  if (save.unlocked) startGame("laser");
+  else { game.message = "Locked: defeat a boss 2 times in a row"; game.messageTimer = 2.5; }
+}
+
+function startGame(characterId) {
+  game.state = "playing";
+  game.paused = false;
+  game.floor = 1;
+  game.roomIndex = 0;
+  game.roomsPerFloor = 3;
+  game.roomTransition = 0;
+  game.message = "";
+  game.messageTimer = 0;
+  game.lastCharacter = characterId;
+  game.particles = [];
+  game.screenShake = 0;
+  mouse.down = false; mouse.released = false;
+
+  player = createPlayer(characterId);
+  enemies = []; projectiles = []; enemyProjectiles = []; lasers = [];
+  boss = null; game.bossActive = false; game.pendingNextFloor = false;
+
+  setupRoom();
+}
+
+// ============================================================
+//  PLAYER UPDATE (smooth movement, balanced damage)
+// ============================================================
+function updatePlayer(dt) {
+  if (!player) return;
+
+  const moveX = (keys["d"] ? 1 : 0) - (keys["a"] ? 1 : 0);
+  const moveY = (keys["s"] ? 1 : 0) - (keys["w"] ? 1 : 0);
+  const len = Math.hypot(moveX, moveY) || 1;
+
+  // Smooth acceleration/deceleration
+  const accel = 14;
+  const decel = 10;
+  const targetVx = moveX !== 0 ? (moveX / len) * player.speed : 0;
+  const targetVy = moveY !== 0 ? (moveY / len) * player.speed : 0;
+  const smoothFactor = (moveX !== 0 || moveY !== 0) ? accel : decel;
+
+  player.vx += (targetVx - player.vx) * smoothFactor * dt;
+  player.vy += (targetVy - player.vy) * smoothFactor * dt;
+
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
+  clampToRoom(player);
+
+  if (player.invincible > 0) player.invincible -= dt;
+
+  // ---- Isaiah: burst fire ----
+  if (player.id === "isaiah") {
+    player.fireCooldown -= dt;
+    if (mouse.down && player.fireCooldown <= 0) {
+      shootLego(player.damage);
+      player.fireCooldown = 1 / player.fireRate;
+    }
+  } else {
+    // ---- Laser character ----
+    player.weakCooldown = Math.max(0, player.weakCooldown - dt);
+    if (mouse.down) {
+      player.charge = Math.min(player.chargeMax, player.charge + dt * 1.1);
+    }
+    if (mouse.released) {
+      if (player.charge >= player.chargeMax) {
+        fireLaser();
+        player.weakCooldown = 0.35;
+      } else if (player.weakCooldown <= 0) {
+        shootLego(0.9);
+        player.weakCooldown = 0.12;
+      }
+      player.charge = 0;
+    }
+  }
+}
+
+function playerTakeDamage(amount) {
+  if (player.invincible > 0) return;
+  player.hearts -= amount;
+  player.invincible = 0.9;
+  game.screenShake = 0.25;
+  spawnParticles(player.x, player.y, "#f0544f", 8, 80);
+  if (player.hearts <= 0) onPlayerDeath();
+}
+
+// ============================================================
+//  ENEMY DEFINITIONS & AI
+// ============================================================
+function diffScale() {
+  // Scale factor: 1.0 at floor 1, grows gently
+  return 1 + (game.floor - 1) * 0.12;
+}
+
+function createEnemy(type, x, y) {
+  const s = diffScale();
+  const base = { x, y, vx: 0, vy: 0, hitFlash: 0 };
+  switch (type) {
+    case "walker":
+      return { ...base, type, r: 14, hp: 4 * s, speed: 68 + game.floor * 3, color: "#d2a6ff",
+        // wanderAngle for slight unpredictable drift
+        wanderAngle: RNG() * Math.PI * 2 };
+    case "charger":
+      return { ...base, type, r: 16, hp: 6 * s, speed: 55, color: "#ff9f6b",
+        state: "idle", timer: rRange(0.6, 1.2), chargeDir: { x: 0, y: 0 }, predictX: 0, predictY: 0 };
+    case "shooter":
+      return { ...base, type, r: 13, hp: 5 * s, speed: 62, color: "#6bd6ff",
+        shootCooldown: rRange(1.1, 1.6), strafeAngle: RNG() * Math.PI * 2, strafeDir: RNG() > 0.5 ? 1 : -1 };
+    case "fast":
+      return { ...base, type, r: 10, hp: 2 * s, speed: 140 + game.floor * 5, color: "#a8ff78",
+        wanderAngle: RNG() * Math.PI * 2 };
+    default:
+      return { ...base, type: "walker", r: 14, hp: 4, speed: 68, color: "#d2a6ff", wanderAngle: 0 };
+  }
+}
+
+function updateEnemies(dt) {
+  for (const e of enemies) {
+    if (e.hitFlash > 0) e.hitFlash -= dt;
+    switch (e.type) {
+      case "walker": updateWalker(e, dt); break;
+      case "charger": updateCharger(e, dt); break;
+      case "shooter": updateShooter(e, dt); break;
+      case "fast": updateFast(e, dt); break;
+    }
+    clampToRoom(e);
+  }
+
+  // Smooth collision separation between enemies
+  for (let i = 0; i < enemies.length; i++) {
+    for (let j = i + 1; j < enemies.length; j++) {
+      separateEntities(enemies[i], enemies[j]);
+    }
+  }
+
+  for (const e of enemies) {
+    if (circleHit(e, player) && player.invincible <= 0) {
+      playerTakeDamage(1);
+      const dir = aimDir(player.x, player.y, e.x, e.y);
+      // Smooth knockback
+      player.vx -= dir.x * 200;
+      player.vy -= dir.y * 200;
+    }
+  }
+
+  enemies = enemies.filter(e => e.hp > 0);
+}
+
+// Walker: moves toward player with slight wander to avoid stacking
+function updateWalker(e, dt) {
+  e.wanderAngle += rRange(-1.5, 1.5) * dt;
+  const toPlayerX = player.x - e.x;
+  const toPlayerY = player.y - e.y;
+  const dist = Math.hypot(toPlayerX, toPlayerY) || 1;
+  // Blend direct pursuit with a little wander
+  const wt = 0.15;
+  const dx = (toPlayerX / dist) * (1 - wt) + Math.cos(e.wanderAngle) * wt;
+  const dy = (toPlayerY / dist) * (1 - wt) + Math.sin(e.wanderAngle) * wt;
+  const len = Math.hypot(dx, dy) || 1;
+  e.vx += (dx / len * e.speed - e.vx) * 8 * dt;
+  e.vy += (dy / len * e.speed - e.vy) * 8 * dt;
+  e.x += e.vx * dt;
+  e.y += e.vy * dt;
+}
+
+// Fast enemy: very quick, erratic
+function updateFast(e, dt) {
+  e.wanderAngle += rRange(-3, 3) * dt;
+  const toPlayerX = player.x - e.x;
+  const toPlayerY = player.y - e.y;
+  const dist = Math.hypot(toPlayerX, toPlayerY) || 1;
+  const wt = 0.3;
+  const dx = (toPlayerX / dist) * (1 - wt) + Math.cos(e.wanderAngle) * wt;
+  const dy = (toPlayerY / dist) * (1 - wt) + Math.sin(e.wanderAngle) * wt;
+  const len = Math.hypot(dx, dy) || 1;
+  e.vx += (dx / len * e.speed - e.vx) * 12 * dt;
+  e.vy += (dy / len * e.speed - e.vy) * 12 * dt;
+  e.x += e.vx * dt;
+  e.y += e.vy * dt;
+}
+
+// Charger: predictive aim at where player will be
+function updateCharger(e, dt) {
+  e.timer -= dt;
+  if (e.state === "idle" && e.timer <= 0) {
+    e.state = "windup";
+    e.timer = 0.55;
+    // Predict player future position
+    const lead = 0.4;
+    e.predictX = player.x + player.vx * lead;
+    e.predictY = player.y + player.vy * lead;
+    e.predictX = Math.max(ROOM.x + 20, Math.min(ROOM.x + ROOM.w - 20, e.predictX));
+    e.predictY = Math.max(ROOM.y + 20, Math.min(ROOM.y + ROOM.h - 20, e.predictY));
+  } else if (e.state === "windup" && e.timer <= 0) {
+    e.state = "charge";
+    e.timer = 0.5;
+    const dir = aimDir(e.x, e.y, e.predictX, e.predictY);
+    e.chargeDir = dir;
+    e.vx = dir.x * 340;
+    e.vy = dir.y * 340;
+  } else if (e.state === "charge") {
+    // Decelerate during charge for smoother feel
+    e.vx *= (1 - dt * 2.5);
+    e.vy *= (1 - dt * 2.5);
+    e.x += e.vx * dt;
+    e.y += e.vy * dt;
+    if (e.timer <= 0) { e.state = "cooldown"; e.timer = 0.8; e.vx = 0; e.vy = 0; }
+  } else if (e.state === "cooldown" && e.timer <= 0) {
+    e.state = "idle";
+    e.timer = rRange(1.0, 1.6);
+  }
+}
+
+// Shooter: strafes while keeping optimal range, leads shot
+function updateShooter(e, dt) {
+  const dist = Math.hypot(player.x - e.x, player.y - e.y);
+  const idealDist = 200;
+
+  // Strafe around player
+  e.strafeAngle += e.strafeDir * 1.4 * dt;
+  const strafeX = Math.cos(e.strafeAngle);
+  const strafeY = Math.sin(e.strafeAngle);
+
+  // Approach/retreat based on distance
+  const radialFactor = dist < idealDist - 40 ? -1 : (dist > idealDist + 40 ? 0.6 : 0);
+  const toPlayer = aimDir(e.x, e.y, player.x, player.y);
+
+  const moveX = toPlayer.x * radialFactor + strafeX * 0.5;
+  const moveY = toPlayer.y * radialFactor + strafeY * 0.5;
+  const mLen = Math.hypot(moveX, moveY) || 1;
+
+  e.vx += (moveX / mLen * e.speed - e.vx) * 6 * dt;
+  e.vy += (moveY / mLen * e.speed - e.vy) * 6 * dt;
+  e.x += e.vx * dt;
+  e.y += e.vy * dt;
+
+  e.shootCooldown -= dt;
+  if (e.shootCooldown <= 0) {
+    // Lead shot: aim slightly ahead of player
+    const lead = 0.25;
+    const aimX = player.x + player.vx * lead;
+    const aimY = player.y + player.vy * lead;
+    const dir = aimDir(e.x, e.y, aimX, aimY);
+    const speed = 200 + diffScale() * 20;
+    enemyProjectiles.push(createProjectile(e.x, e.y, dir.x, dir.y, speed, 1.0, "enemy"));
+    e.shootCooldown = rRange(1.2, 1.8);
+  }
+}
+
+// Smooth entity separation (no hard teleport)
+function separateEntities(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dist = Math.hypot(dx, dy) || 0.01;
+  const minDist = a.r + b.r + 2;
+  if (dist < minDist) {
+    const push = (minDist - dist) * 0.5;
+    const nx = dx / dist;
+    const ny = dy / dist;
+    a.x -= nx * push;
+    a.y -= ny * push;
+    b.x += nx * push;
+    b.y += ny * push;
+  }
+}
+
+// ============================================================
+//  BOSS — improved attack patterns
+// ============================================================
+function createBoss() {
+  const s = diffScale();
+  const hp = Math.round((100 + game.floor * 25) * s);
+  return {
+    x: W / 2, y: ROOM.y + 100,
+    vx: 0, vy: 0,
+    r: 46, hp, maxHp: hp,
+    color: "#f0544f",
+    state: "roam",
+    phase: 1,           // 1 = above 50% hp, 2 = below
+    attackCooldown: 2.2,
+    attackQueue: [],
+    roamTarget: { x: W / 2, y: ROOM.y + 100 },
+    roamTimer: 2.0,
+    spinAngle: 0,
+    spinBurst: 0,
+    telegraphTimer: 0,
+    telegraphTarget: null
+  };
+}
+
+function updateBoss(dt) {
+  if (!boss) return;
+
+  // Phase transition
+  const hpRatio = boss.hp / boss.maxHp;
+  if (hpRatio < 0.5 && boss.phase === 1) {
+    boss.phase = 2;
+    boss.attackCooldown = 0.5;
+    game.message = "Boss enraged!";
+    game.messageTimer = 1.5;
+    game.screenShake = 0.4;
+    spawnParticles(boss.x, boss.y, "#ff4444", 20, 140);
+  }
+
+  // Movement
+  if (boss.state === "charge") {
+    boss.vx *= (1 - dt * 3.5);
+    boss.vy *= (1 - dt * 3.5);
+    boss.x += boss.vx * dt;
+    boss.y += boss.vy * dt;
+    boss.telegraphTimer -= dt;
+    if (boss.telegraphTimer <= 0) boss.state = "roam";
+  } else {
+    // Smooth roaming
+    boss.roamTimer -= dt;
+    if (boss.roamTimer <= 0) {
+      const margin = 100;
+      boss.roamTarget = {
+        x: rRange(ROOM.x + margin, ROOM.x + ROOM.w - margin),
+        y: rRange(ROOM.y + margin, ROOM.y + ROOM.h * 0.6)
+      };
+      boss.roamTimer = rRange(1.5, 2.8);
+    }
+    const dx = boss.roamTarget.x - boss.x;
+    const dy = boss.roamTarget.y - boss.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const roamSpeed = boss.phase === 2 ? 95 : 55;
+    boss.vx += (dx / dist * roamSpeed - boss.vx) * 4 * dt;
+    boss.vy += (dy / dist * roamSpeed - boss.vy) * 4 * dt;
+    boss.x += boss.vx * dt;
+    boss.y += boss.vy * dt;
+  }
+
+  clampToRoom(boss);
+
+  // Attack logic
+  boss.attackCooldown -= dt;
+  if (boss.attackCooldown <= 0 && boss.state !== "charge") {
+    bossAttack();
+    const cooldown = boss.phase === 2 ? rRange(0.9, 1.5) : rRange(1.5, 2.4);
+    boss.attackCooldown = cooldown;
+  }
+
+  // Contact damage
+  if (circleHit(boss, player)) {
+    playerTakeDamage(1);
+    const dir = aimDir(player.x, player.y, boss.x, boss.y);
+    player.vx -= dir.x * 280;
+    player.vy -= dir.y * 280;
+  }
+}
+
+function bossAttack() {
+  const roll = RNG();
+  const phase2 = boss.phase === 2;
+
+  if (roll < 0.20) {
+    // Radial burst — more bullets in phase 2
+    const count = phase2 ? 20 : 14;
+    const offset = RNG() * Math.PI * 2;
+    for (let i = 0; i < count; i++) {
+      const a = offset + (i / count) * Math.PI * 2;
+      const speed = phase2 ? 250 : 210;
+      enemyProjectiles.push(createProjectile(boss.x, boss.y, Math.cos(a), Math.sin(a), speed, 1.0, "enemy"));
+    }
+  } else if (roll < 0.40) {
+    // Aimed spread — wider spread in phase 2
+    const base = Math.atan2(player.y - boss.y, player.x - boss.x);
+    const spread = phase2 ? 0.22 : 0.17;
+    const count = phase2 ? 7 : 5;
+    const speed = phase2 ? 290 : 260;
+    for (let i = 0; i < count; i++) {
+      const a = base + (i - (count - 1) / 2) * spread;
+      enemyProjectiles.push(createProjectile(boss.x, boss.y, Math.cos(a), Math.sin(a), speed, 1.0, "enemy"));
+    }
+  } else if (roll < 0.55) {
+    // Spiral burst
+    boss.spinAngle = boss.spinAngle || 0;
+    const count = phase2 ? 4 : 3;
+    const speed = phase2 ? 230 : 200;
+    for (let i = 0; i < count; i++) {
+      const a = boss.spinAngle + (i / count) * Math.PI * 2;
+      enemyProjectiles.push(createProjectile(boss.x, boss.y, Math.cos(a), Math.sin(a), speed, 1.0, "enemy"));
+    }
+    boss.spinAngle += 0.38;
+  } else if (roll < 0.68) {
+    // Summon minions (fewer in later floors to keep it manageable)
+    const count = Math.min(3 + game.floor, 5);
+    const types = phase2 ? ["walker", "fast", "shooter"] : ["walker", "walker", "charger"];
+    for (let i = 0; i < count; i++) {
+      const spot = randomPointInRoom(true);
+      enemies.push(createEnemy(types[i % types.length], spot.x, spot.y));
+    }
+    spawnParticles(boss.x, boss.y, "#ffaa44", 10, 100);
+  } else if (roll < 0.82) {
+    // Predictive charge toward player
+    const lead = 0.45;
+    const aimX = player.x + player.vx * lead;
+    const aimY = player.y + player.vy * lead;
+    const dir = aimDir(boss.x, boss.y, aimX, aimY);
+    boss.state = "charge";
+    boss.vx = dir.x * (phase2 ? 440 : 370);
+    boss.vy = dir.y * (phase2 ? 440 : 370);
+    boss.telegraphTimer = phase2 ? 0.55 : 0.7;
+  } else {
+    // Double spiral (phase 2 exclusive pattern)
+    if (phase2) {
+      boss.spinAngle = boss.spinAngle || 0;
+      for (let wave = 0; wave < 2; wave++) {
+        for (let i = 0; i < 3; i++) {
+          const a = boss.spinAngle + (i / 3) * Math.PI * 2 + wave * (Math.PI / 3);
+          enemyProjectiles.push(createProjectile(boss.x, boss.y, Math.cos(a), Math.sin(a), 200 + wave * 60, 1.0, "enemy"));
+        }
+      }
+      boss.spinAngle += 0.52;
+    } else {
+      // Cross pattern in phase 1
+      for (let i = 0; i < 4; i++) {
+        const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+        enemyProjectiles.push(createProjectile(boss.x, boss.y, Math.cos(a), Math.sin(a), 230, 1.0, "enemy"));
+      }
+    }
+  }
+}
+
+// ============================================================
+//  PROJECTILES (smooth physics with proper arc/gravity-free)
+// ============================================================
+function createProjectile(x, y, dx, dy, speed, damage, owner) {
+  const len = Math.hypot(dx, dy) || 1;
+  return {
+    x, y,
+    vx: (dx / len) * speed,
+    vy: (dy / len) * speed,
+    r: owner === "player" ? 5 : 5,
+    damage,
+    owner,
+    life: 2.8
+  };
+}
+
+function shootLego(damage) {
+  const dir = aimDir(player.x, player.y, mouse.x, mouse.y);
+  projectiles.push(createProjectile(player.x, player.y, dir.x, dir.y, player.projSpeed, damage, "player"));
+}
+
+function fireLaser() {
+  const dir = aimDir(player.x, player.y, mouse.x, mouse.y);
+  const dps = 65 + game.floor * 7;
+  lasers.push({
+    x: player.x, y: player.y,
+    dx: dir.x, dy: dir.y,
+    length: 530, width: 14,
+    life: 0.30, dps
+  });
+  game.screenShake = 0.1;
+  spawnParticles(player.x + dir.x * 50, player.y + dir.y * 50, "#73d7ff", 6, 60);
+}
+
+function updateProjectiles(dt) {
+  // Player projectiles
+  for (const p of projectiles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+    if (!insideBounds(p.x, p.y)) { p.life = 0; continue; }
+
+    // Hit enemies
+    for (const e of enemies) {
+      if (circleHit(p, e)) {
+        e.hp -= p.damage;
+        e.hitFlash = 0.15;
+        spawnParticles(p.x, p.y, e.color, 4, 50);
+        p.life = 0;
+        break;
+      }
+    }
+    // Hit boss
+    if (p.life > 0 && boss && circleHit(p, boss)) {
+      boss.hp -= p.damage;
+      spawnParticles(p.x, p.y, boss.color, 5, 60);
+      p.life = 0;
+    }
+  }
+  projectiles = projectiles.filter(p => p.life > 0);
+
+  // Enemy projectiles
+  for (const p of enemyProjectiles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+    if (!insideBounds(p.x, p.y)) { p.life = 0; continue; }
+    if (circleHit(p, player)) {
+      playerTakeDamage(1);
+      spawnParticles(p.x, p.y, "#f0544f", 5, 50);
+      p.life = 0;
+    }
+  }
+  enemyProjectiles = enemyProjectiles.filter(p => p.life > 0);
+
+  // Lasers
+  for (const laser of lasers) {
+    laser.life -= dt;
+    applyLaserDamage(laser, dt);
+  }
+  lasers = lasers.filter(l => l.life > 0);
+}
+
+function applyLaserDamage(laser, dt) {
+  const x2 = laser.x + laser.dx * laser.length;
+  const y2 = laser.y + laser.dy * laser.length;
+  for (const e of enemies) {
+    if (lineHitsCircle(laser.x, laser.y, x2, y2, e.x, e.y, e.r + laser.width * 0.5)) {
+      e.hp -= laser.dps * dt;
+      e.hitFlash = 0.12;
+    }
+  }
+  if (boss && lineHitsCircle(laser.x, laser.y, x2, y2, boss.x, boss.y, boss.r + laser.width * 0.5)) {
+    boss.hp -= laser.dps * dt;
+  }
+}
+
+// ============================================================
+//  WAVE SPAWNING SYSTEM
+// ============================================================
+function setupRoom() {
+  enemies = []; projectiles = []; enemyProjectiles = []; lasers = [];
+  boss = null; game.bossActive = false; game.pendingNextFloor = false;
+  game.roomTransition = 0;
+  game.wave = 0; game.waveTimer = 0; game.wavePending = false;
+
+  if (game.roomIndex < game.roomsPerFloor) {
+    // Wave-based enemy rooms
+    game.totalWaves = 2 + Math.min(game.floor, 3);
+    spawnWave();
+  } else {
+    boss = createBoss();
+    game.bossActive = true;
+  }
+}
+
+function spawnWave() {
+  game.wave++;
+  const waveEnemies = [];
+  const baseCount = 2 + game.floor;
+  const count = Math.min(baseCount + Math.floor(game.wave * 0.8), 10);
+
+  for (let i = 0; i < count; i++) {
+    const spot = randomPointInRoom(true);
+    let type;
+    // Scale enemy types by floor and wave
+    const r = RNG();
+    if (game.floor <= 1 && game.wave <= 1) {
+      type = r < 0.7 ? "walker" : "charger";
+    } else if (game.floor <= 2) {
+      type = r < 0.45 ? "walker" : r < 0.75 ? "charger" : "shooter";
+    } else {
+      type = r < 0.3 ? "walker" : r < 0.55 ? "charger" : r < 0.8 ? "shooter" : "fast";
+    }
+    waveEnemies.push(createEnemy(type, spot.x, spot.y));
+  }
+
+  enemies.push(...waveEnemies);
+  game.wavePending = false;
+
+  // Flash
+  spawnParticles(W / 2, H / 2, "#ffffff", 6, 150);
+  if (game.wave > 1) {
+    game.message = `Wave ${game.wave}!`;
+    game.messageTimer = 1.0;
+  }
+}
+
+function updateRoom(dt) {
+  if (game.roomTransition > 0) {
+    game.roomTransition -= dt;
+    if (game.roomTransition <= 0) {
+      if (game.pendingNextFloor) { game.pendingNextFloor = false; nextFloor(); }
+      else { game.roomIndex++; setupRoom(); }
+    }
+    return;
+  }
+
+  // Check for next wave
+  if (!game.bossActive && !game.wavePending && enemies.length === 0) {
+    if (game.wave < game.totalWaves) {
+      game.wavePending = true;
+      game.waveTimer = game.waveDelay;
+    } else {
+      // All waves done — room cleared
+      game.message = "Room cleared!";
+      game.messageTimer = 1.2;
+      game.roomTransition = 1.3;
+    }
+  }
+
+  // Wave countdown
+  if (game.wavePending) {
+    game.waveTimer -= dt;
+    if (game.waveTimer <= 0) spawnWave();
+  }
+
+  // Boss defeated
+  if (game.bossActive && boss && boss.hp <= 0) {
+    boss = null; game.bossActive = false; game.pendingNextFloor = true;
+    onBossDefeated();
+    game.message = "Boss defeated! Floor +1";
+    game.messageTimer = 2.0;
+    game.roomTransition = 2.0;
+    game.screenShake = 0.5;
+  }
+}
+
+function nextFloor() {
+  game.floor++;
+  game.roomIndex = 0;
+  setupRoom();
+}
+
+function onBossDefeated() {
+  save.bossStreak++;
+  if (save.bossStreak >= 2) save.unlocked = true;
+  storeSave();
+}
+
+// ============================================================
+//  PARTICLES
+// ============================================================
+function spawnParticles(x, y, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const a = RNG() * Math.PI * 2;
+    const s = rRange(speed * 0.4, speed);
+    game.particles.push({
+      x, y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s,
+      r: rRange(1.5, 4),
+      life: rRange(0.3, 0.7),
+      maxLife: 0.7,
+      color
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (const p of game.particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= (1 - dt * 5);
+    p.vy *= (1 - dt * 5);
+    p.life -= dt;
+  }
+  game.particles = game.particles.filter(p => p.life > 0);
+}
+
+// ============================================================
+//  MAIN UPDATE
+// ============================================================
+function update(dt) {
+  if (game.state !== "playing") return;
+
+  // Screen shake decay
+  if (game.screenShake > 0) game.screenShake -= dt * 4;
+  if (game.screenShake < 0) game.screenShake = 0;
+
+  if (game.messageTimer > 0) game.messageTimer -= dt;
+
+  updatePlayer(dt);
+  updateEnemies(dt);
+  updateBoss(dt);
+  updateProjectiles(dt);
+  updateParticles(dt);
+  updateRoom(dt);
+}
+
+// ============================================================
+//  DRAW
+// ============================================================
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  let sx = 0, sy = 0;
+  if (game.screenShake > 0) {
+    const mag = game.screenShake * 10;
+    sx = (RNG() - 0.5) * mag;
+    sy = (RNG() - 0.5) * mag;
+    ctx.save();
+    ctx.translate(sx, sy);
+  }
+
+  drawRoom();
+
+  if (game.state === "title") { drawTitle(); if (sx) ctx.restore(); return; }
+  if (game.state === "gameover") { drawGameOver(); if (sx) ctx.restore(); return; }
+
+  drawParticles();
+  drawProjectiles();
+  drawEnemies();
+  drawBoss();
+  drawPlayer();
+  drawHUD();
+
+  if (game.messageTimer > 0) {
+    const a = Math.min(1, game.messageTimer);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f3d28b";
+    ctx.font = "bold 22px Trebuchet MS";
+    ctx.fillText(game.message, W / 2, ROOM.y + ROOM.h + 22);
+    ctx.restore();
+  }
+
+  // Wave countdown display
+  if (game.wavePending && !game.bossActive) {
+    const t = Math.ceil(game.waveTimer);
+    ctx.textAlign = "center";
+    ctx.fillStyle = `rgba(255,150,80,${0.5 + 0.5 * Math.sin(Date.now() / 200)})`;
+    ctx.font = "bold 18px Trebuchet MS";
+    ctx.fillText(`Next wave in ${t}…`, W / 2, ROOM.y + 30);
+  }
+
+  if (game.paused) drawPause();
+  if (sx) ctx.restore();
+}
+
+function drawRoom() {
+  ctx.fillStyle = "#111520";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#151a25";
+  ctx.fillRect(ROOM.x, ROOM.y, ROOM.w, ROOM.h);
+
+  // Subtle grid lines
+  ctx.strokeStyle = "rgba(255,255,255,0.04)";
+  ctx.lineWidth = 1;
+  const cols = 12, rows = 8;
+  for (let i = 1; i < cols; i++) {
+    const x = ROOM.x + (ROOM.w / cols) * i;
+    ctx.beginPath(); ctx.moveTo(x, ROOM.y); ctx.lineTo(x, ROOM.y + ROOM.h); ctx.stroke();
+  }
+  for (let i = 1; i < rows; i++) {
+    const y = ROOM.y + (ROOM.h / rows) * i;
+    ctx.beginPath(); ctx.moveTo(ROOM.x, y); ctx.lineTo(ROOM.x + ROOM.w, y); ctx.stroke();
+  }
+
+  ctx.strokeStyle = "#2a3140";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(ROOM.x, ROOM.y, ROOM.w, ROOM.h);
+}
+
+function drawParticles() {
+  for (const p of game.particles) {
+    const a = Math.max(0, p.life / (p.maxLife || 0.7));
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * a, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawPlayer() {
+  if (!player) return;
+  ctx.save();
+  if (player.invincible > 0) ctx.globalAlpha = 0.55 + 0.45 * Math.sin(Date.now() / 60);
+  ctx.fillStyle = player.color;
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Glow effect
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = player.color;
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Eye
+  ctx.fillStyle = "#1a1a1a";
+  const eyeDir = aimDir(player.x, player.y, mouse.x, mouse.y);
+  ctx.beginPath();
+  ctx.arc(player.x + eyeDir.x * 7, player.y + eyeDir.y * 7, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Laser charge ring
+  if (player.id === "laser" && player.charge > 0) {
+    const t = player.charge / player.chargeMax;
+    ctx.strokeStyle = `rgba(115,215,255,${0.25 + t * 0.65})`;
+    ctx.lineWidth = 3 + t * 3;
+    ctx.shadowBlur = 20 * t;
+    ctx.shadowColor = "#73d7ff";
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r + 6 + t * 12, -Math.PI / 2, -Math.PI / 2 + t * Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+
+function drawEnemies() {
+  for (const e of enemies) {
+    ctx.save();
+    if (e.hitFlash > 0) {
+      ctx.globalAlpha = 0.55 + 0.45 * Math.sin(e.hitFlash * 80);
+      ctx.shadowBlur = 14;
+      ctx.shadowColor = "#ffffff";
+    }
+    ctx.fillStyle = e.color;
+
+    if (e.type === "walker" || e.type === "fast") {
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
+      ctx.fill();
+      // Eye dot toward player
+      ctx.fillStyle = "#1a1a1a";
+      const dir = aimDir(e.x, e.y, player.x, player.y);
+      ctx.beginPath();
+      ctx.arc(e.x + dir.x * 5, e.y + dir.y * 5, 3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (e.type === "charger") {
+      // Diamond shape, windup indicator
+      if (e.state === "windup") {
+        ctx.shadowBlur = 18;
+        ctx.shadowColor = e.color;
+      }
+      ctx.beginPath();
+      ctx.moveTo(e.x, e.y - e.r * 1.1);
+      ctx.lineTo(e.x + e.r, e.y);
+      ctx.lineTo(e.x, e.y + e.r * 1.1);
+      ctx.lineTo(e.x - e.r, e.y);
+      ctx.closePath();
+      ctx.fill();
+    } else if (e.type === "shooter") {
+      ctx.fillRect(e.x - e.r, e.y - e.r, e.r * 2, e.r * 2);
+      ctx.fillStyle = "#0a0a0a";
+      ctx.fillRect(e.x - 3, e.y - e.r - 5, 6, 9);
+    }
+    ctx.restore();
+  }
+}
+
+function drawBoss() {
+  if (!boss) return;
+  ctx.save();
+
+  // Pulsing glow
+  const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 300);
+  ctx.shadowBlur = 20 + pulse * 10;
+  ctx.shadowColor = boss.color;
+
+  // Body
+  ctx.fillStyle = boss.color;
+  ctx.beginPath();
+  ctx.arc(boss.x, boss.y, boss.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eyes
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#2b0d0d";
+  ctx.beginPath();
+  ctx.arc(boss.x - 15, boss.y - 10, 9, 0, Math.PI * 2);
+  ctx.arc(boss.x + 15, boss.y - 10, 9, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Glowing eye pupils
+  ctx.fillStyle = boss.phase === 2 ? "#ff8800" : "#ff2200";
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = boss.phase === 2 ? "#ff8800" : "#ff2200";
+  ctx.beginPath();
+  ctx.arc(boss.x - 15, boss.y - 10, 4, 0, Math.PI * 2);
+  ctx.arc(boss.x + 15, boss.y - 10, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Charge telegraph ring
+  if (boss.state === "charge") {
+    const t = Math.min(1, (0.7 - boss.telegraphTimer) / 0.7);
+    ctx.strokeStyle = `rgba(255,80,80,${0.8 - t * 0.5})`;
+    ctx.lineWidth = 4;
+    ctx.shadowBlur = 16;
+    ctx.shadowColor = "#ff4444";
+    ctx.beginPath();
+    ctx.arc(boss.x, boss.y, boss.r + 10 + t * 20, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawProjectiles() {
+  // Player projectiles
+  for (const p of projectiles) {
+    ctx.save();
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = "#f4c542";
+    ctx.fillStyle = "#f4e090";
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Enemy projectiles
+  for (const p of enemyProjectiles) {
+    ctx.save();
+    ctx.shadowBlur = 6;
+    ctx.shadowColor = "#f0544f";
+    ctx.fillStyle = "#ff6666";
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Laser beams
+  for (const laser of lasers) {
+    ctx.save();
+    const fade = laser.life / 0.3;
+    ctx.globalAlpha = fade;
+    // Core beam
+    ctx.strokeStyle = "rgba(180,240,255,0.95)";
+    ctx.lineWidth = laser.width * 0.5;
+    ctx.lineCap = "round";
+    ctx.shadowBlur = 24;
+    ctx.shadowColor = "#73d7ff";
+    ctx.beginPath();
+    ctx.moveTo(laser.x, laser.y);
+    ctx.lineTo(laser.x + laser.dx * laser.length, laser.y + laser.dy * laser.length);
+    ctx.stroke();
+    // Outer glow
+    ctx.strokeStyle = "rgba(115,215,255,0.35)";
+    ctx.lineWidth = laser.width * 2;
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.moveTo(laser.x, laser.y);
+    ctx.lineTo(laser.x + laser.dx * laser.length, laser.y + laser.dy * laser.length);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  if (!player) return;
+
+  ctx.textAlign = "left";
+  ctx.font = "15px Trebuchet MS";
+  ctx.fillStyle = "#c6c9cf";
+  ctx.fillText(`Floor ${game.floor}`, ROOM.x, 30);
+  ctx.fillText(`Room ${Math.min(game.roomIndex + 1, game.roomsPerFloor + 1)}/${game.roomsPerFloor + 1}`, ROOM.x + 90, 30);
+
+  // Wave indicator (only for non-boss rooms)
+  if (!game.bossActive && game.totalWaves > 0) {
+    ctx.fillText(`Wave ${Math.min(game.wave, game.totalWaves)}/${game.totalWaves}`, ROOM.x + 220, 30);
+  }
+
+  // Hearts
+  for (let i = 0; i < player.maxHearts; i++) {
+    drawHeart(ROOM.x + i * 26, 42, i < player.hearts);
+  }
+
+  // Boss HP bar
+  if (game.bossActive && boss) {
+    const barW = 380, barH = 14;
+    const bx = W / 2 - barW / 2;
+    const by = 22;
+    ctx.fillStyle = "#2b0d0d";
+    ctx.fillRect(bx, by, barW, barH);
+    const ratio = Math.max(0, boss.hp / boss.maxHp);
+    const barColor = ratio < 0.5 ? "#ff8800" : "#f0544f";
+    ctx.fillStyle = barColor;
+    ctx.fillRect(bx, by, barW * ratio, barH);
+    ctx.strokeStyle = "#851e1e";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, barW, barH);
+    ctx.fillStyle = "#e6e6e6";
+    ctx.font = "12px Trebuchet MS";
+    ctx.textAlign = "center";
+    ctx.fillText("BOSS", W / 2, by - 4);
+    ctx.textAlign = "left";
+  }
+
+  // Difficulty indicator
+  ctx.fillStyle = "#555e70";
+  ctx.font = "13px Trebuchet MS";
+  ctx.textAlign = "right";
+  ctx.fillText(`×${diffScale().toFixed(1)} difficulty`, ROOM.x + ROOM.w, 30);
+  ctx.textAlign = "left";
+}
+
+function drawHeart(x, y, full) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(0.8, 0.8);
+  if (full) { ctx.shadowBlur = 8; ctx.shadowColor = "#f0544f"; }
+  ctx.fillStyle = full ? "#f0544f" : "#39404a";
+  ctx.beginPath();
+  ctx.moveTo(12, 6);
+  ctx.bezierCurveTo(12, 0, 0, 0, 0, 8);
+  ctx.bezierCurveTo(0, 16, 12, 22, 12, 26);
+  ctx.bezierCurveTo(12, 22, 24, 16, 24, 8);
+  ctx.bezierCurveTo(24, 0, 12, 0, 12, 6);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCharacterCard(x, y, stats, unlocked) {
+  ctx.fillStyle = unlocked ? "#1b202b" : "#13161f";
+  ctx.fillRect(x, y, 200, 150);
+  ctx.strokeStyle = unlocked ? "#2f3545" : "#202632";
+  ctx.strokeRect(x, y, 200, 150);
+  ctx.fillStyle = unlocked ? "#e6e6e6" : "#767a82";
+  ctx.font = "18px Trebuchet MS";
+  ctx.textAlign = "left";
+  ctx.fillText(stats.name, x + 14, y + 28);
+  ctx.font = "13px Trebuchet MS";
+  ctx.fillStyle = unlocked ? "#c6c9cf" : "#5c616a";
+  ctx.fillText(stats.description, x + 14, y + 52);
+  ctx.fillText(`Hearts: ${stats.maxHearts}`, x + 14, y + 76);
+  ctx.fillText(`Speed: ${stats.speed}`, x + 14, y + 98);
+  if (!unlocked) {
+    ctx.fillStyle = "#f0544f";
+    ctx.fillText("LOCKED", x + 14, y + 126);
+    ctx.fillStyle = "#8aa0b7";
+    ctx.fillText(`${save.bossStreak}/2 boss streak`, x + 88, y + 126);
+  }
+}
+
+// ============================================================
+//  MENUS
+// ============================================================
+function drawTitle() {
+  ctx.fillStyle = "rgba(8,10,14,0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#f7f2e8";
+  ctx.font = "bold 44px Trebuchet MS";
+  ctx.textAlign = "center";
+  ctx.fillText("Isaiah Rogue", W / 2, 128);
+  ctx.font = "17px Trebuchet MS";
+  ctx.fillStyle = "#c6c9cf";
+  ctx.fillText("WASD to move  •  Mouse to aim  •  Click to shoot", W / 2, 168);
+  ctx.fillText("Enemies spawn in waves  •  ESC to pause", W / 2, 192);
+
+  drawCharacterCard(W / 2 - 220, 250, CHARACTERS.isaiah, true);
+  drawCharacterCard(W / 2 + 20, 250, CHARACTERS.laser, save.unlocked);
+
+  ctx.font = "15px Trebuchet MS";
+  ctx.fillStyle = "#8aa0b7";
+  ctx.fillText("Press 1 or Enter for Isaiah  •  Press 2 for the Eye Laser", W / 2, 468);
+
+  if (game.messageTimer > 0) {
+    ctx.fillStyle = "#f0544f";
+    ctx.font = "15px Trebuchet MS";
+    ctx.fillText(game.message, W / 2, 496);
+  }
+}
+
+function drawGameOver() {
+  ctx.fillStyle = "rgba(8,10,14,0.78)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#f0544f";
+  ctx.font = "bold 42px Trebuchet MS";
+  ctx.shadowBlur = 24;
+  ctx.shadowColor = "#f0544f";
+  ctx.fillText("Game Over", W / 2, 200);
+  ctx.shadowBlur = 0;
+  ctx.font = "18px Trebuchet MS";
+  ctx.fillStyle = "#c6c9cf";
+  ctx.fillText(`Reached Floor ${game.floor}`, W / 2, 240);
+  ctx.fillText("Press Enter to try again", W / 2, 272);
+}
+
+function drawPause() {
+  ctx.fillStyle = "rgba(10,12,18,0.6)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#e6e6e6";
+  ctx.font = "bold 32px Trebuchet MS";
+  ctx.textAlign = "center";
+  ctx.fillText("Paused", W / 2, H / 2 - 12);
+  ctx.font = "16px Trebuchet MS";
+  ctx.fillStyle = "#8aa0b7";
+  ctx.fillText("Press ESC to resume", W / 2, H / 2 + 22);
+}
+
+// ============================================================
+//  HELPERS
+// ============================================================
+function clampToRoom(e) {
+  const r = e.r || 0;
+  e.x = Math.max(ROOM.x + r, Math.min(ROOM.x + ROOM.w - r, e.x));
+  e.y = Math.max(ROOM.y + r, Math.min(ROOM.y + ROOM.h - r, e.y));
+  // Bounce velocity off walls
+  if (e.vx !== undefined) {
+    if (e.x <= ROOM.x + r || e.x >= ROOM.x + ROOM.w - r) e.vx *= -0.3;
+    if (e.y <= ROOM.y + r || e.y >= ROOM.y + ROOM.h - r) e.vy *= -0.3;
+  }
+}
+
+function aimDir(x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.hypot(dx, dy) || 1;
+  return { x: dx / len, y: dy / len };
+}
+
+function circleHit(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y) < (a.r + b.r);
+}
+
+function lineHitsCircle(x1, y1, x2, y2, cx, cy, cr) {
+  const vx = x2 - x1, vy = y2 - y1;
+  const wx = cx - x1, wy = cy - y1;
+  const c1 = wx * vx + wy * vy;
+  if (c1 <= 0) return Math.hypot(cx - x1, cy - y1) <= cr;
+  const c2 = vx * vx + vy * vy;
+  if (c1 >= c2) return Math.hypot(cx - x2, cy - y2) <= cr;
+  const t = c1 / c2;
+  return Math.hypot(cx - (x1 + t * vx), cy - (y1 + t * vy)) <= cr;
+}
+
+function insideBounds(x, y) {
+  return x > ROOM.x - 50 && x < ROOM.x + ROOM.w + 50 && y > ROOM.y - 50 && y < ROOM.y + ROOM.h + 50;
+}
+
+function randomPointInRoom(avoidPlayer) {
+  let x, y;
+  for (let i = 0; i < 10; i++) {
+    x = ROOM.x + 40 + RNG() * (ROOM.w - 80);
+    y = ROOM.y + 40 + RNG() * (ROOM.h - 80);
+    if (!avoidPlayer || !player || Math.hypot(x - player.x, y - player.y) >= 130) break;
+  }
+  return { x, y };
+}
+
+function onPlayerDeath() {
+  save.bossStreak = 0;
+  storeSave();
+  game.paused = false;
+  game.state = "gameover";
+}
+
+function loadSave() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return { bossStreak: 0, unlocked: false };
+    const p = JSON.parse(raw);
+    return { bossStreak: p.bossStreak || 0, unlocked: !!p.unlocked };
+  } catch { return { bossStreak: 0, unlocked: false }; }
+}
+
+function storeSave() {
+  localStorage.setItem(SAVE_KEY, JSON.stringify(save));
+}
+</script>
+</body>
+</html>
